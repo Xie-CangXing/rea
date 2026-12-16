@@ -12,7 +12,7 @@ jobs:
       - name: Sync with upstream
         run: gh repo sync ${{ github.repository }} -b ${{ github.ref_name }}
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
 
 
 
