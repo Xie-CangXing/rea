@@ -1,4 +1,5 @@
-/** JSON escapes a control code unit using two or six ASCII characters. */
+import { splitsSurrogatePair } from "../kernel/hasUnpairedSurrogate.js";
+
 export const jsonControlEscapeLength = (unit: number): number =>
   unit === 0x08 ||
   unit === 0x09 ||
@@ -8,10 +9,6 @@ export const jsonControlEscapeLength = (unit: number): number =>
     ? 2
     : 6;
 
-/**
- * JSON string-body bytes for the character at an in-range UTF-16 index.
- * A four-byte result identifies a valid pair and consumes two code units.
- */
 export const jsonStringCharacterByteLength = (
   value: string,
   index: number,
@@ -21,32 +18,26 @@ export const jsonStringCharacterByteLength = (
   if (unit < 0x20) return jsonControlEscapeLength(unit);
   if (unit < 0x80) return 1;
   if (unit < 0x800) return 2;
-  if (unit >= 0xd800 && unit <= 0xdbff) {
-    const next = value.charCodeAt(index + 1);
-    return next >= 0xdc00 && next <= 0xdfff ? 4 : 6;
-  }
-  return unit >= 0xdc00 && unit <= 0xdfff ? 6 : 3;
+  if (unit >= 0xd800 && unit <= 0xdfff)
+    return splitsSurrogatePair(value, index + 1) ? 4 : 6;
+  return 3;
 };
 
-/** UTF-8 JSON string bytes without serialization; above budget only establishes overflow. */
 export const jsonStringByteLength = (
   value: string,
   budget = Number.POSITIVE_INFINITY,
 ): number => {
-  // Unescaped text has its native UTF-8 length. Stop before surrogate code
-  // units so the bounded loop continues to distinguish pairs from lone units.
   let index = 0;
   let bytes = 2;
   if (value.length >= 1024 && value.length + 2 <= budget) {
     const prefixEnd =
       /["\\\u0000-\u001f\ud800-\udfff]/.exec(value)?.index ?? value.length;
-    const prefixBytes = Buffer.byteLength(
-      prefixEnd === value.length ? value : value.slice(0, prefixEnd),
-      "utf8",
-    );
-    if (prefixBytes + 2 <= budget) {
+    const prefix =
+      prefixEnd === value.length ? value : value.slice(0, prefixEnd);
+    const prefixBytes = Buffer.byteLength(prefix, "utf8") + 2;
+    if (prefixBytes <= budget) {
       index = prefixEnd;
-      bytes = prefixBytes + 2;
+      bytes = prefixBytes;
     }
   }
   for (; index < value.length && bytes <= budget; index++) {

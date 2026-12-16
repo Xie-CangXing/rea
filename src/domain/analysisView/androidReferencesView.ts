@@ -1,3 +1,4 @@
+import { cachedImmutableJsonIndex } from "../immutableJson.js";
 import { completeSummaryView, subjectContext } from "./analysisViewBase.js";
 import { z } from "zod";
 
@@ -13,17 +14,9 @@ import {
   type ByteBoundedRows,
 } from "./byteBoundedViewRows.js";
 import { filterSet, pickFields } from "./selectViewRows.js";
-import { invalidAnalysisView } from "./analysisViewErrors.js";
-import {
-  createAnalysisViewResultReader,
-  type AnalysisViewParent,
-} from "./analysisViewParent.js";
+import { createReportProjector } from "./analysisViewParent.js";
 import { byteBoundedItemsPage } from "./analysisViewCoverage.js";
-import {
-  ownedView,
-  type AdmittedView,
-  type SummaryAnalysisView,
-} from "./analysisViewShape.js";
+import type { SummaryAnalysisView } from "./analysisViewShape.js";
 
 export const TRACE_ANDROID_REFERENCES_OPERATION =
   "trace_android_references" as const;
@@ -33,12 +26,10 @@ type Trace = z.output<typeof traceSchema>;
 type Reference = Trace["references"][number];
 type ReferencesView = z.output<typeof androidReferencesViewSchema>;
 
-/** Packages listed in a summary, most referenced first. */
 const SUMMARY_PACKAGES = 32;
 
 const count = z.int().nonnegative();
 
-/** The trace target and coverage, with counts in place of the using nodes. */
 export const androidReferencesSummarySchema = traceSchema
   .omit({ references: true })
   .extend({
@@ -60,19 +51,16 @@ export const androidReferencesSummarySchema = traceSchema
       ),
   });
 
-/** One using node with its position in the complete inventory. */
 export const androidReferenceRowSchema = traceSchema.shape.references.element
   .partial()
   .extend({ index: count });
 
-/** One distinct top class and how many using nodes it contains. */
 export const androidReferenceTopClassRowSchema = z.strictObject({
   top_class: z.string(),
   package: z.string(),
   references: count,
 });
 
-/** The trace target every page carries, so a page names what it traced. */
 export const androidReferencesTargetSchema = traceSchema.pick({
   target_definition: true,
   reference_scope: true,
@@ -87,9 +75,6 @@ export const androidReferencesTargetSchema = traceSchema.pick({
   reference_unit: true,
 });
 
-const readTrace = createAnalysisViewResultReader(traceSchema);
-
-/** The package of a class name: the part before its last dot. */
 const packageOf = (name: string) => {
   const dot = name.lastIndexOf(".");
   return dot === -1 ? "" : name.slice(0, dot);
@@ -126,7 +111,6 @@ const summarize = (
   };
 };
 
-/** One top class's using nodes, counted by kind. */
 interface TopClassGroup {
   readonly top_class: string;
   readonly package: string;
@@ -134,29 +118,24 @@ interface TopClassGroup {
   readonly references: number;
 }
 
-/** Top classes sorted by name, grouped once per retained trace. */
-const groupedTraces = new WeakMap<Trace, readonly TopClassGroup[]>();
-const topClassGroups = (trace: Trace): readonly TopClassGroup[] => {
-  const known = groupedTraces.get(trace);
-  if (known !== undefined) return known;
+const buildTopClassGroups = (trace: Trace): readonly TopClassGroup[] => {
   const groups = new Map<string, Map<string, number>>();
   for (const row of trace.references) {
     const kinds = groups.get(row.top_class) ?? new Map<string, number>();
     kinds.set(row.kind, (kinds.get(row.kind) ?? 0) + 1);
     groups.set(row.top_class, kinds);
   }
-  const sorted = [...groups]
+  return [...groups]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([top_class, kinds]) => {
       let references = 0;
       for (const n of kinds.values()) references += n;
       return { top_class, package: packageOf(top_class), kinds, references };
     });
-  groupedTraces.set(trace, sorted);
-  return sorted;
 };
 
-/** Exact filters shared by both facets; undefined fields match everything. */
+const cachedTopClassGroups = cachedImmutableJsonIndex(buildTopClassGroups);
+
 const filtersOf = (view: ReferencesView) => ({
   kinds: filterSet(view.kinds),
   packages: filterSet(view.packages),
@@ -173,7 +152,6 @@ const matcher = (view: ReferencesView) => {
     (tops === undefined || tops.has(row.top_class));
 };
 
-/** A group's using nodes of the selected kinds. */
 const groupCount = (
   group: TopClassGroup,
   kinds: ReadonlySet<string> | undefined,
@@ -184,7 +162,6 @@ const groupCount = (
   return count;
 };
 
-/** One page of distinct top classes, counted by the selected kinds. */
 const topClassesPage = (
   trace: Trace,
   view: Extract<ReferencesView, { facet: "top-classes" }>,
@@ -194,7 +171,7 @@ const topClassesPage = (
   const filtered =
     kinds !== undefined || packages !== undefined || tops !== undefined;
   return selectByteBoundedViewRows(
-    topClassGroups(trace),
+    cachedTopClassGroups(trace) ?? buildTopClassGroups(trace),
     view,
     {
       matches: filtered
@@ -213,7 +190,6 @@ const topClassesPage = (
   );
 };
 
-/** One page of using nodes with only the selected fields. */
 const referencesPage = (
   references: readonly Reference[],
   view: Extract<ReferencesView, { facet: "references" }>,
@@ -234,68 +210,56 @@ const referencesPage = (
   );
 };
 
-/** Project a retained reference trace's summary, using nodes or top classes. */
-export const projectAndroidReferencesView = (
-  parent: AnalysisViewParent,
-  request: AdmittedView,
-) => {
-  const admitted = ownedView<SummaryAnalysisView | ReferencesView>(
-    request,
-    "summary",
-    "android-references",
-  );
-  if (admitted === undefined)
-    return invalidAnalysisView(
-      "Select an android-references or summary view.",
-      "kind",
+export const projectAndroidReferencesView = createReportProjector(
+  traceSchema,
+  ["summary", "android-references"],
+  "Select an android-references or summary view.",
+  (parent, admitted: SummaryAnalysisView | ReferencesView, trace) => {
+    const artifactContext = subjectContext(
+      parent,
+      TRACE_ANDROID_REFERENCES_OPERATION,
+      "Android reference views require the recorded APK subject identity.",
     );
-  const parsed = readTrace(parent);
-  if (!parsed.ok) return parsed;
-  // The engine digest identifies the JAR, never the APK subject.
-  const artifactContext = subjectContext(
-    parent,
-    TRACE_ANDROID_REFERENCES_OPERATION,
-    "Android reference views require the recorded APK subject identity.",
-  );
-  if (!artifactContext.ok) return artifactContext;
-  const trace = parsed.value;
-  const shared = {
-    ...artifactContext.value,
-    unknowns: [
-      "Static using nodes do not establish runtime calls, reflection or dynamic dispatch.",
-    ],
-  };
-  if (admitted.kind === "summary")
-    return completeSummaryView(shared, admitted, summarize(trace));
-  const view = admitted;
-  const { references, engine: _engine, ...target } = trace;
-  const context = {
-    ...shared,
-    kind: "android-references" as const,
-    view,
-    target,
-  };
-  const owner = byteBoundedItemsPageOwner(parent.evidenceId, view.facet, {
-    ...context,
-    facet: view.facet,
-  });
-  const finish = <
-    const Header extends {
-      facet: ReferencesView["facet"];
-      view: ReferencesView;
-    },
-    Row,
-  >(
-    header: Header,
-    page: Result<ByteBoundedRows<Row>, AnalysisResourceConstraintError>,
-  ) => {
-    if (!page.ok) return page;
-    return ok(byteBoundedItemsPage({ ...context, ...header }, page.value));
-  };
-  return view.facet === "top-classes"
-    ? finish({ facet: view.facet, view }, topClassesPage(trace, view, owner))
-    : finish(
-        { facet: view.facet, view },
-        referencesPage(references, view, owner),
-      );
-};
+    if (!artifactContext.ok) return artifactContext;
+    const shared = {
+      ...artifactContext.value,
+      unknowns: [
+        "Static using nodes do not establish runtime calls, reflection or dynamic dispatch.",
+      ],
+    };
+    if (admitted.kind === "summary")
+      return completeSummaryView(shared, admitted, summarize(trace));
+    const view = admitted;
+    const { references, engine: _engine, ...target } = trace;
+    const context = {
+      ...shared,
+      kind: "android-references" as const,
+      view,
+      target,
+    };
+    const owner = byteBoundedItemsPageOwner(parent.evidenceId, view.facet, {
+      ...context,
+      facet: view.facet,
+    });
+    const finish = <
+      const Header extends {
+        facet: ReferencesView["facet"];
+        view: ReferencesView;
+      },
+      Row,
+    >(
+      header: Header,
+      page: Result<ByteBoundedRows<Row>, AnalysisResourceConstraintError>,
+    ) => {
+      if (!page.ok) return page;
+      return ok(byteBoundedItemsPage({ ...context, ...header }, page.value));
+    };
+    return view.facet === "top-classes"
+      ? finish({ facet: view.facet, view }, topClassesPage(trace, view, owner))
+      : finish(
+          { facet: view.facet, view },
+          referencesPage(references, view, owner),
+        );
+  },
+  "kind",
+);

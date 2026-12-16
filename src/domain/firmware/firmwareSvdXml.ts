@@ -4,15 +4,16 @@ import { decodeLimit, malformedInput } from "../parseFailure.js";
 import { err, ok, type Result } from "../result.js";
 import {
   parseXmlDocumentWithinNodeLimit,
+  xmlFirstChildNamed,
   type XmlParseFailure,
 } from "../xmlDocument.js";
+import { SVD_PARAMETER_BUDGETS } from "./firmwareSvdBudgets.js";
 
 export interface SvdParseOptions {
   readonly maxXmlNodes?: number;
   readonly maxExpandedChars?: number;
 }
 
-/** Read the CMSIS-SVD device element under the caller's XML node limit. */
 export const readSvdDeviceElement = (
   xml: string,
   maximumNodes: number,
@@ -42,7 +43,21 @@ export const readSvdDeviceElement = (
     : ok(root);
 };
 
-/** Charge materialized CMSIS-SVD metadata against the expansion allowance. */
+export const readSvdPeripherals = (xml: string, options?: SvdParseOptions) => {
+  const maxXmlNodes =
+    options?.maxXmlNodes ??
+    SVD_PARAMETER_BUDGETS.max_svd_xml_nodes.default_value;
+  const maxExpandedChars =
+    options?.maxExpandedChars ??
+    SVD_PARAMETER_BUDGETS.max_svd_expanded_chars.default_value;
+  const root = readSvdDeviceElement(xml, maxXmlNodes);
+  if (!root.ok) return root;
+  return ok({
+    peripheralsEl: xmlFirstChildNamed(root.value, "peripherals"),
+    maxExpandedChars,
+  });
+};
+
 export const createSvdExpansionCharge = (
   maximum: number,
   detail: () => string,

@@ -2,21 +2,16 @@ import { artifactSummaryView } from "./analysisViewBase.js";
 import { z } from "zod";
 import { managedFeatureInventorySchema } from "../managed/managedFeatureInventory.js";
 import { createSummaryReportProjector } from "./analysisViewParent.js";
-import { createSummaryTextBound } from "./analysisViewText.js";
-import { boundedList, type BoundedList } from "../boundedList.js";
+import { createSummaryTextBound, omissionNotice } from "./analysisViewText.js";
+import { boundedList } from "../boundedList.js";
 
-/** Enums listed in the summary, kind-named first; the rest stay in the complete parent. */
 const SUMMARY_ENUMS = 48;
-/** Enum argument groups listed, most sites first. */
 const SUMMARY_ARGUMENT_GROUPS = 32;
-/** GUID literals listed. */
 const SUMMARY_GUIDS = 16;
-/** UTF-16 code-unit cap for summary names so summaries stay within the agent budget. */
 const SUMMARY_TEXT_UNITS = 200;
 
 const count = z.int().nonnegative();
 
-/** Per-enum and per-group counts; members and sites stay in the complete parent. */
 export const managedFeatureInventorySummarySchema =
   managedFeatureInventorySchema
     .pick({ artifact: true, coverage: true })
@@ -30,7 +25,6 @@ export const managedFeatureInventorySummarySchema =
         }),
       ),
       enum_count: count,
-      /** Enum arguments grouped by the parameter's enum type. */
       enum_argument_groups: z.array(
         z.strictObject({
           enum: z.string(),
@@ -49,13 +43,11 @@ export const managedFeatureInventorySummarySchema =
       limitation_count: count,
     });
 
-/** Summarize a retained feature inventory without reading the assembly again. */
 export const projectManagedFeatureInventoryView = createSummaryReportProjector(
   managedFeatureInventorySchema,
   "Managed feature inventory Evidence supports the summary view.",
   (parent, view, report) => {
     const text = createSummaryTextBound(SUMMARY_TEXT_UNITS);
-    // Kind-named enums first, then by argument sites; the sort is stable.
     const enums = boundedList(
       [...report.enums].sort(
         (left, right) =>
@@ -109,20 +101,12 @@ export const projectManagedFeatureInventoryView = createSummaryReportProjector(
       text_truncated: text.truncated,
       limitation_count: report.limitations.length,
     };
-    const omissionNotice = (
-      { items, omitted }: BoundedList<unknown>,
-      what: string,
-    ) =>
-      omitted > 0
-        ? [
-            `The summary lists ${String(items.length)} of ${String(items.length + omitted)} ${what}; inspect parent Evidence ${parent.evidenceId} for the rest.`,
-          ]
-        : [];
+    const { evidenceId } = parent;
     const required = [
-      ...omissionNotice(enums, "enums"),
-      ...omissionNotice(ranked, "enum argument groups"),
-      ...omissionNotice(guids, "GUID literals"),
-      ...text.truncationNotice(parent.evidenceId),
+      ...omissionNotice(enums, "enums", evidenceId),
+      ...omissionNotice(ranked, "enum argument groups", evidenceId),
+      ...omissionNotice(guids, "GUID literals", evidenceId),
+      ...text.truncationNotice(evidenceId),
     ];
     return artifactSummaryView(parent, view, {
       operation: "inventory_managed_features",
