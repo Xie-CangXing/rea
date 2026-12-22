@@ -1,3 +1,12 @@
+export interface RecordedCliRootCommand {
+  readonly name: string;
+  readonly description?: string | undefined;
+}
+
+export const recordedCliRootCommands = ():
+  | readonly RecordedCliRootCommand[]
+  | undefined => undefined;
+
 export const RECORDED_CLI_COMMAND_REGISTRATIONS:
   | Readonly<Record<string, string>>
   | undefined = undefined;
